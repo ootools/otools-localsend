@@ -4,6 +4,7 @@ pub mod event_bridge;
 pub mod file_resources;
 mod image_budget;
 pub mod models;
+pub mod netif;
 pub mod runtime;
 pub mod sender;
 pub mod server;

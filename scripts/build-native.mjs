@@ -34,6 +34,15 @@ const bytes = fs.readFileSync(source);
 for (const symbol of ['otools_plugin_invoke', 'otools_plugin_free']) {
   if (!bytes.includes(Buffer.from(symbol))) throw new Error(`Missing native export: ${symbol}`);
 }
+// --arch 产出带架构后缀的库（六平台 CI 用）；架构后缀与
+// platform-packages.mjs 的 source 名一致（macOS x64 → x86_64）。
+// 不传则写宿主默认名（保持本地 dev / 老流程兼容）。
+const arch = option('arch', '');
+const archSuffix = { win32: { x64: 'x64', arm64: 'arm64' }, linux: { x64: 'x64', arm64: 'arm64' }, darwin: { x64: 'x86_64', arm64: 'arm64' } }[platform]?.[arch];
+if (arch && !archSuffix) throw new Error(`Unsupported --arch ${arch} for ${platform}`);
+const stagedName = archSuffix
+  ? ({ win32: 'Windows', darwin: 'macOS', linux: 'Linux' }[platform]) + `-${archSuffix}` + names[1].slice(names[1].indexOf('.'))
+  : names[1];
 fs.mkdirSync(path.join(root, 'lib'), { recursive: true });
-fs.copyFileSync(source, path.join(root, 'lib', names[1]));
-console.log(`Staged lib/${names[1]} (${(bytes.length / 1048576).toFixed(2)} MiB)`);
+fs.copyFileSync(source, path.join(root, 'lib', stagedName));
+console.log(`Staged lib/${stagedName} (${(bytes.length / 1048576).toFixed(2)} MiB)`);

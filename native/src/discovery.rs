@@ -16,6 +16,7 @@
 
 use crate::event_bridge::WebEventBroadcaster;
 use crate::models::DeviceInfo;
+use crate::netif::local_ipv4_interfaces;
 use crate::service::wait_cancelled;
 use crate::settings::Settings;
 use serde::Serialize;
@@ -406,14 +407,44 @@ async fn discovery_session(state: &DiscoveryShared, socket: &UdpSocket) {
     }
 }
 
+/// Send one announce on every usable local interface.
+///
+/// Windows chooses the multicast egress interface by metric (VPN/tunnel
+/// adapters often win over the physical LAN), which makes discovery
+/// asymmetric: peers see us while we never see them. Pinning `IP_MULTICAST_IF`
+/// to each interface in turn, and joining the group on each of them at bind
+/// time, makes both directions use the same set of LAN segments.
 async fn send_announce(state: &DiscoveryShared, socket: &UdpSocket) {
     let info = state.snapshot_local_info();
     let frame = announce_frame(&info, true);
-    if let Err(error) = socket
-        .send_to(&frame, (MULTICAST_GROUP, DISCOVERY_PORT))
-        .await
-    {
-        eprintln!("otools-localsend discovery: send announce: {error}");
+    let interfaces = local_ipv4_interfaces();
+    if interfaces.is_empty() {
+        // No enumerable interface: preserve the historical default-route send.
+        if let Err(error) = socket
+            .send_to(&frame, (MULTICAST_GROUP, DISCOVERY_PORT))
+            .await
+        {
+            eprintln!("otools-localsend discovery: send announce: {error}");
+        }
+        return;
+    }
+    let sock_ref = socket2::SockRef::from(socket);
+    for interface in interfaces {
+        if let Err(error) = sock_ref.set_multicast_if_v4(&interface) {
+            eprintln!("otools-localsend discovery: multicast if {interface}: {error}");
+            continue;
+        }
+        if let Err(error) = socket
+            .send_to(&frame, (MULTICAST_GROUP, DISCOVERY_PORT))
+            .await
+        {
+            eprintln!("otools-localsend discovery: send announce via {interface}: {error}");
+        }
+    }
+    // Restore the default interface so any unrelated send from this socket
+    // (e.g. a future unicast path) is not pinned to the last LAN adapter.
+    if let Err(error) = sock_ref.set_multicast_if_v4(&Ipv4Addr::UNSPECIFIED) {
+        eprintln!("otools-localsend discovery: reset multicast if: {error}");
     }
 }
 
@@ -480,7 +511,24 @@ fn bind_multicast_socket(port: u16) -> io::Result<StdUdpSocket> {
         Ipv4Addr::UNSPECIFIED,
         port,
     ))))?;
-    socket.join_multicast_v4(&MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)?;
+    // Join on every usable local interface. `INADDR_ANY` alone would join
+    // just one Windows interface, so on a machine with Tailscale/VMware/
+    // Hyper-V adapters we would only hear announcements from that one NIC.
+    let interfaces = local_ipv4_interfaces();
+    let mut joined = 0;
+    for interface in &interfaces {
+        match socket.join_multicast_v4(&MULTICAST_GROUP, interface) {
+            Ok(()) => joined += 1,
+            Err(error) => eprintln!(
+                "otools-localsend discovery: join multicast on {interface}: {error}"
+            ),
+        }
+    }
+    if joined == 0 {
+        // Fallback: join on the default interface if enumeration failed or
+        // every explicit join was rejected. Keeps single-NIC hosts working.
+        socket.join_multicast_v4(&MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)?;
+    }
     // NOTE: IP_MULTICAST_LOOP stays at the Windows default (enabled). On
     // Windows the flag gates the delivery of ALL local loop-copies TO this
     // socket, not just our own sends — disabling it makes same-host peers

@@ -906,6 +906,7 @@ dependencies = [
  "http-body-util",
  "image",
  "image-webp",
+ "libc",
  "rcgen",
  "reqwest",
  "rustls",
@@ -919,6 +920,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

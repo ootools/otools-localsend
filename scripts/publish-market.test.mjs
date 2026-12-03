@@ -30,6 +30,21 @@ test('market payload uses actual packageUrl and a renderable raw logo field',()=
   // logo 必须走 raw.githubusercontent.com：Release 资产链是 octet-stream+attachment，<img> 拒载
   assert.equal(p.logo,'https://raw.githubusercontent.com/owner/repo/v1.0.0/logo.svg');
 });
+test('six-platform payload sets packageMode=1 and all six packageUrl fields',()=>{
+  const manifest={packid:'plugin-a',uuid:'plugin-a',version:'1.0.0',displayName:'A',entry:'dist/index.html'};
+  const p=marketPayload(manifest,'owner/repo','v1.0.0','1.0.0',{platformPackages:true});
+  assert.equal(p.packageMode,1);
+  assert.equal(p.packageUrl,undefined,'combined packageUrl must not be declared in split mode');
+  const base='https://github.com/owner/repo/releases/download/v1.0.0/plugin-a-1.0.0';
+  for (const [field,suffix] of [
+    ['packageUrlWindows','-windows'],['packageUrlWindowsArm','-windows-arm'],
+    ['packageUrlLinux','-linux'],['packageUrlLinuxArm','-linux-arm'],
+    ['packageUrlMacos','-macos'],['packageUrlMacosIntel','-macos-intel'],
+  ]) {
+    assert.equal(p[field],`${base}${suffix}.oplg`,field);
+  }
+  assert.equal(p.logo,'https://raw.githubusercontent.com/owner/repo/v1.0.0/logo.svg');
+});
 test('version inputs cannot inject shell or publish a mismatched tag',()=>{
   assert.throws(()=>releaseMeta({packid:'a',version:'1.0.0'},'1.0.0; echo bad',''));
   assert.throws(()=>releaseMeta({packid:'a',version:'1.0.0'},'','v2.0.0'));

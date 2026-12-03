@@ -1,0 +1,94 @@
+# 六平台原生库构建矩阵（六变体各用一个原生 runner，避免 cross 工具链问题）。
+#
+# 每个 job 编一个架构的 cdylib，产出带架构后缀的库文件并上传为 artifact：
+#   Windows-x64.dll / Windows-arm64.dll / Linux-x64.so / Linux-arm64.so /
+#   macOS-arm64.dylib / macOS-x86_64.dylib
+# release-plugin.yml 把它们汇总后，pack-plugin.mjs --platform/--arch 挑对应
+# 架构的库放进各平台包，包内统一改回宿主默认名（lib/Windows.dll 等）。
+#
+# 注意：ring（rustls 的 C 加密后端）需要 C 编译器与汇编器；原生 runner 自带
+# 对应工具链，逐个目标都能编过。不用 cross 编译。
+name: native-build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest,    artifact: windows-x64,    source: otools_localsend_native.dll, output: Windows-x64.dll,     test_lib: Windows.dll }
+          - { os: windows-11-arm,    artifact: windows-arm64,  source: otools_localsend_native.dll, output: Windows-arm64.dll,   test_lib: Windows.dll }
+          - { os: ubuntu-latest,     artifact: linux-x64,      source: libotools_localsend_native.so, output: Linux-x64.so,       test_lib: Linux.so }
+          - { os: ubuntu-24.04-arm,  artifact: linux-arm64,    source: libotools_localsend_native.so, output: Linux-arm64.so,     test_lib: Linux.so }
+          - { os: macos-15,          artifact: macos-arm64,    source: libotools_localsend_native.dylib, output: macOS-arm64.dylib,   test_lib: macOS.dylib }
+          - { os: macos-15-intel,    artifact: macos-x86_64,   source: libotools_localsend_native.dylib, output: macOS-x86_64.dylib, test_lib: macOS.dylib }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> native/target
+          key: localsend-${{ matrix.artifact }}
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+      - name: 原生回归测试
+        run: cargo test --locked --manifest-path native/Cargo.toml
+      - name: 构建 cdylib
+        run: cargo build --locked --release --manifest-path native/Cargo.toml
+      - name: 暂存平台库
+        shell: bash
+        env:
+          SOURCE: ${{ matrix.source }}
+          OUTPUT: ${{ matrix.output }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/lib
+          cp "native/target/release/$SOURCE" "artifacts/lib/$OUTPUT"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      # smoke 脚本按默认库名加载，这里把刚编出的架构库软链/复制成默认名再跑。
+      - name: 原生启停与端口释放冒烟
+        shell: bash
+        env:
+          OUTPUT: ${{ matrix.output }}
+          TEST_LIB: ${{ matrix.test_lib }}
+        run: |
+          set -euo pipefail
+          cp "artifacts/lib/$OUTPUT" "lib/$TEST_LIB"
+          python -I scripts/service-ports.test.py
+          python -I scripts/native-events.test.py
+          python -I scripts/smoke-native.py --library "lib/$TEST_LIB"
+      - name: 图片资源与另存为实际动态库回归
+        shell: bash
+        env:
+          OUTPUT: ${{ matrix.output }}
+          TEST_LIB: ${{ matrix.test_lib }}
+        run: |
+          set -euo pipefail
+          python -I scripts/file-content-test.py --library "lib/$TEST_LIB"
+      - name: 官方线格式与 TLS 客户端身份互测
+        shell: bash
+        env:
+          TEST_LIB: ${{ matrix.test_lib }}
+        run: python -I scripts/official-wire-test.py --library "lib/$TEST_LIB"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-native-${{ matrix.artifact }}
+          path: artifacts/lib/*
+          if-no-files-found: error
+          retention-days: 14

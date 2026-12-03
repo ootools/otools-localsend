@@ -1,6 +1,7 @@
-# 发布插件：v* tag（或手动）触发构建 → 打包 .oplg → 校验 → GitHub Release → 市场同步。
-# 三平台库全部由 CI 构建；macOS 为 Intel + Apple Silicon Universal2。
-# 任一平台缺失时禁止发布，不能把不完整的安装包当成通用包。
+# 发布插件：v* tag（或手动）触发构建 → 六平台原生库 → 六平台 .oplg → 校验 →
+# GitHub Release → 市场同步（packageMode=1，六个 packageUrl* 字段）。
+# 六个平台/架构的原生库全部由 CI 原生 runner 构建（见 native-build.yml），
+# 任一平台缺失时禁止发布，不能把不完整的安装包当成完整发布。
 # 市场上架由仓库变量 OTOOLS_PUBLISH_MARKET == 'true' 门控，secrets 名沿用模板：XYCLOUD_PAT 等。
 name: release-plugin
 run-name: "插件${{ inputs.dry_run && '验证' || '发布' }} · ${{ inputs.display_version || github.ref_name }}"
@@ -36,58 +37,7 @@ concurrency:
 
 jobs:
   native:
-    name: 原生库（${{ matrix.os }}）
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            artifact: plugin-lib-windows
-            library: Windows.dll
-          - os: ubuntu-latest
-            artifact: plugin-lib-linux
-            library: Linux.so
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
-      - name: 安装独立协议测试依赖
-        run: pnpm install --frozen-lockfile
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: native
-      - name: 原生回归测试
-        run: cargo test --locked --manifest-path native/Cargo.toml
-      - name: 构建原生库
-        run: node scripts/build-native.mjs
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.x"
-      - name: 原生启停与端口释放冒烟
-        run: |
-          python -I scripts/service-ports.test.py
-          python -I scripts/native-events.test.py
-          python -I scripts/smoke-native.py --library lib/${{ matrix.library }}
-      - name: 图片资源与另存为实际动态库回归
-        run: python -I scripts/file-content-test.py --library lib/${{ matrix.library }}
-      - name: 独立官方线格式与 TLS 客户端身份互测
-        run: python -I scripts/official-wire-test.py --library lib/${{ matrix.library }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: lib
-          if-no-files-found: error
-          retention-days: 14
-
-  macos:
-    uses: ./.github/workflows/macos-native.yml
+    uses: ./.github/workflows/native-build.yml
 
   web:
     name: 构建前端
@@ -116,9 +66,9 @@ jobs:
           retention-days: 14
 
   build:
-    name: 装配打包
-    needs: [native, macos, web]
-    runs-on: windows-latest
+    name: 装配打包（六平台）
+    needs: [native, web]
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
       packid: ${{ steps.meta.outputs.packid }}
@@ -134,11 +84,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      # 三平台产物均来自本次 CI；Mac 构建失败会阻止本任务执行。
-      - name: 汇集各平台原生库
+      # 六个平台库来自本次 CI；任一缺库都会在 pack 阶段报错。
+      - name: 汇集六平台原生库
         uses: actions/download-artifact@v4
         with:
-          pattern: plugin-lib-*
+          pattern: plugin-native-*
           path: lib
           merge-multiple: true
       - name: 汇集前端产物
@@ -159,29 +109,36 @@ jobs:
       - name: 发布脚本回归测试
         shell: bash
         run: node --test scripts/*.test.mjs
-      - name: 打包各平台独立包与通用包
+      - name: 打包六平台独立包（packageMode=1）
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          node scripts/pack-plugin.mjs --out dist-pack --version "$VERSION" --require-all-platforms
-          for p in windows macos linux; do
-            node scripts/pack-plugin.mjs --out dist-pack --version "$VERSION" --platform "$p" --require-all-platforms
-          done
-      - name: 独立验证插件包
+          node scripts/pack-plugin.mjs --platform windows --arch x64    --out dist-pack --version "$VERSION"
+          node scripts/pack-plugin.mjs --platform windows --arch arm64  --out dist-pack --version "$VERSION"
+          node scripts/pack-plugin.mjs --platform linux   --arch x64    --out dist-pack --version "$VERSION"
+          node scripts/pack-plugin.mjs --platform linux   --arch arm64  --out dist-pack --version "$VERSION"
+          node scripts/pack-plugin.mjs --platform macos   --arch arm64  --out dist-pack --version "$VERSION"
+          node scripts/pack-plugin.mjs --platform macos   --arch x64    --out dist-pack --version "$VERSION"
+      - name: 独立验证六个插件包
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           PACKID: ${{ steps.meta.outputs.packid }}
-        run: node scripts/verify-plugin.mjs dist-pack --require-all-platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          for suffix in windows windows-arm linux linux-arm macos macos-intel; do
+            node scripts/verify-plugin.mjs --out "dist-pack/$suffix"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: oplg
           path: |
-            dist-pack/*.oplg
-            dist-pack/plugin.json
-            dist-pack/logo.svg
-            dist-pack/SHA256SUMS
+            dist-pack/*/*.oplg
+            dist-pack/*/plugin.json
+            dist-pack/*/logo.svg
+            dist-pack/*/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
       - name: 构建摘要
@@ -191,8 +148,11 @@ jobs:
           PUBLISH_ENABLED: ${{ steps.meta.outputs.publish_enabled }}
         shell: bash
         run: |
-          printf '### 插件构建完成\n- 插件：`%s`\n- 版本：`%s`\n- 允许正式发布：`%s`\n\n' "$PACKID" "$VERSION" "$PUBLISH_ENABLED" >> "$GITHUB_STEP_SUMMARY"
-          cat dist-pack/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+          printf '### 插件构建完成（六平台分包）\n- 插件：`%s`\n- 版本：`%s`\n- 允许正式发布：`%s`\n\n' "$PACKID" "$VERSION" "$PUBLISH_ENABLED" >> "$GITHUB_STEP_SUMMARY"
+          find dist-pack -name SHA256SUMS | sort | while read -r sums; do
+            printf '#### %s\n' "$(dirname "$sums")"
+            cat "$sums" >> "$GITHUB_STEP_SUMMARY"
+          done
 
   publish:
     needs: build
@@ -213,11 +173,16 @@ jobs:
         with:
           name: oplg
           path: release-assets
-      - name: 发布前重新验证产物
+      - name: 发布前重新验证六个插件包
         env:
           VERSION: ${{ needs.build.outputs.version }}
           PACKID: ${{ needs.build.outputs.packid }}
-        run: node scripts/verify-plugin.mjs release-assets --require-all-platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          for suffix in windows windows-arm linux linux-arm macos macos-intel; do
+            node scripts/verify-plugin.mjs --out "release-assets/$suffix"
+          done
       - name: 检查市场凭证配置（不发送凭证、不上架）
         if: ${{ needs.build.outputs.market_requested == 'true' }}
         env:
@@ -253,7 +218,7 @@ jobs:
               gh release create "$RELEASE_TAG" --target "$COMMIT_SHA" --title "$RELEASE_TAG" --notes "${PACKID} v${RELEASE_VERSION}"
             fi
           fi
-          gh release upload "$RELEASE_TAG" release-assets/*.oplg release-assets/logo.svg release-assets/plugin.json release-assets/SHA256SUMS --clobber
+          gh release upload "$RELEASE_TAG" release-assets/*/*.oplg --clobber
       # OIDC 获取和使用在同一进程完成，秘密不经过 job outputs 或 artifact。
       - name: 授权并提交市场
         if: ${{ needs.build.outputs.market_enabled == 'true' }}
@@ -268,12 +233,14 @@ jobs:
           OTOOLS_MARKET_API: ${{ vars.OTOOLS_MARKET_API || 'https://otools-api.lingyun.net/api/v1/otools/plugin/publish' }}
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
-          PLUGIN_MANIFEST: release-assets/plugin.json
+          PLUGIN_MANIFEST: release-assets/windows/plugin.json
+          PLATFORM_PACKAGES: "1"
         run: node scripts/publish-market.mjs
       - name: 发布摘要
         env:
           PUBLISH_ENABLED: ${{ needs.build.outputs.publish_enabled }}
           MARKET_ENABLED: ${{ needs.build.outputs.market_enabled }}
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+        shell: bash
         run: |
           printf '### 发布检查完成\n- 正式发布：`%s`\n- 市场提交：`%s`\n- 标签：`%s`\n' "$PUBLISH_ENABLED" "$MARKET_ENABLED" "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"

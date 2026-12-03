@@ -16,6 +16,14 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { option, readZip, validateManifest, validateEntries, PLATFORM_LIBS, requireAllPlatformLibraries } from './package-utils.mjs';
+import { PLATFORM_TARGETS } from './platform-packages.mjs';
+
+/** 后缀 → 应有的库文件名。六平台优先，旧三平台后缀保留兼容。 */
+function expectedLibraryForSuffix(suffix) {
+  const target = PLATFORM_TARGETS.find((item) => item.suffix === suffix);
+  if (target) return `lib/${path.basename(target.entry)}`;
+  return PLATFORM_LIBS[suffix] ? `lib/${PLATFORM_LIBS[suffix]}` : null;
+}
 
 try {
   const root = path.resolve(option('root', path.join(path.dirname(fileURLToPath(import.meta.url)), '..')));
@@ -55,10 +63,10 @@ try {
     const suffix = filename.slice(`${manifest.packid}-${manifest.version}`.length, -'.oplg'.length);
     if (requireAll && suffix === '') requireAllPlatformLibraries(entries);
     if (suffix.startsWith('-')) {
-      const expected = PLATFORM_LIBS[suffix.slice(1)];
+      const expected = expectedLibraryForSuffix(suffix.slice(1));
       if (!expected) throw new Error(`Unknown package platform suffix: ${filename}`);
-      if (libraries.length !== 1 || libraries[0] !== `lib/${expected}`) {
-        throw new Error(`Platform package ${filename} must contain exactly lib/${expected}`);
+      if (libraries.length !== 1 || libraries[0] !== expected) {
+        throw new Error(`Platform package ${filename} must contain exactly ${expected}`);
       }
     }
     console.log(`Verified ${filename}: ${entries.size} files, CRC and SHA256 valid, bridge marker present, native ${libraries.join(', ')}, panel mode`);

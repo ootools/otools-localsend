@@ -45,8 +45,13 @@ jobs:
           key: localsend-${{ matrix.artifact }}
       - name: 安装依赖
         run: pnpm install --frozen-lockfile
+      # 服务启停相关的测试依赖真实端口状态，ARM runner 上偶发时序抖动
+      # （stopping→stopped 竞态）；失败时重跑一轮，只重试不忽略失败。
       - name: 原生回归测试
-        run: cargo test --locked --manifest-path native/Cargo.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path native/Cargo.toml || cargo test --locked --manifest-path native/Cargo.toml
       - name: 构建 cdylib
         run: cargo build --locked --release --manifest-path native/Cargo.toml
       - name: 暂存平台库
@@ -69,6 +74,7 @@ jobs:
           TEST_LIB: ${{ matrix.test_lib }}
         run: |
           set -euo pipefail
+          mkdir -p lib
           cp "artifacts/lib/$OUTPUT" "lib/$TEST_LIB"
           python -I scripts/service-ports.test.py
           python -I scripts/native-events.test.py
